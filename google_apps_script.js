@@ -56,6 +56,18 @@ var SCHEMAS = {
     "Settlement_ID", "Tenancy_ID", "Tenant_ID", "Property_ID", "Exit_Date", "Security_Deposit",
     "Unpaid_Rent", "Unpaid_Elec", "Maintenance_Deductions", "Damage_Deductions", "Other_Deductions",
     "Total_Deductions", "Refund_Payable", "Status", "Reviewed_By", "Created_At"
+  ],
+  Roles: ["Role_ID", "Role_Key", "Display_Name", "Description", "Updated_At"],
+  Permissions: ["Permission_ID", "Role_Key", "Permission_Key", "Allowed", "Updated_At"],
+  Rental_Agreements: [
+    "Agreement_ID", "Property_ID", "Owner_ID", "Tenant_ID", "Tenant_Name", "Property_Title",
+    "Start_Date", "End_Date", "Monthly_Rent", "Security_Deposit", "Terms", "Status",
+    "Created_At", "Updated_At"
+  ],
+  Maintenance_Requests: [
+    "Request_ID", "Property_ID", "Owner_ID", "Tenant_ID", "Tenant_Name", "Property_Title",
+    "Title", "Category", "Priority", "Description", "Status", "Owner_Notes",
+    "Created_At", "Updated_At"
   ]
 };
 
@@ -121,6 +133,11 @@ function doPost(e) {
     }
     if (action === "auth_logout") {
       return handleLogout(ss, data.sessionToken);
+    }
+
+    // Public Owner Self-Registration (NEVER permits admin/super_admin role)
+    if (action === "auth_register_owner") {
+      return handleRegisterOwner(ss, data);
     }
 
     // Public Tenant Registration & Application Status Tracking
@@ -205,6 +222,13 @@ function doPost(e) {
         return forbiddenResponse("Only administrators can create owner accounts.");
       }
       return handleAdminCreateOwner(ss, session, data);
+    }
+
+    if (action === "admin_delete_owner") {
+      if (session.role !== "admin") {
+        return forbiddenResponse("Only administrators can delete owner accounts.");
+      }
+      return handleAdminDeleteOwner(ss, session, data);
     }
 
     if (action === "admin_create_tenant") {
@@ -362,6 +386,68 @@ function doPost(e) {
       return handleSendBillEmail(ss, session, data);
     }
 
+    // Properties CRUD (Owner-scoped or Admin)
+    if (action === "get_properties") {
+      return handleGetProperties(ss, session);
+    }
+    if (action === "create_property") {
+      if (session.role !== "owner" && session.role !== "admin") return forbiddenResponse("Only owners and administrators can add properties.");
+      return handleCreateProperty(ss, session, data);
+    }
+    if (action === "update_property") {
+      if (session.role !== "owner" && session.role !== "admin") return forbiddenResponse("Only owners and administrators can update properties.");
+      return handleUpdateProperty(ss, session, data);
+    }
+    if (action === "delete_property") {
+      if (session.role !== "owner" && session.role !== "admin") return forbiddenResponse("Only owners and administrators can delete properties.");
+      return handleDeleteProperty(ss, session, data);
+    }
+
+    // Rental Agreements CRUD (Owner/Admin manage; Tenant read own)
+    if (action === "get_agreements") {
+      return handleGetAgreements(ss, session);
+    }
+    if (action === "create_agreement") {
+      if (session.role !== "owner" && session.role !== "admin") return forbiddenResponse("Only owners and administrators can create rental agreements.");
+      return handleCreateAgreement(ss, session, data);
+    }
+    if (action === "update_agreement") {
+      if (session.role !== "owner" && session.role !== "admin") return forbiddenResponse("Only owners and administrators can update rental agreements.");
+      return handleUpdateAgreement(ss, session, data);
+    }
+
+    // Maintenance Requests CRUD (Tenant create/read own; Owner/Admin manage scoped)
+    if (action === "get_maintenance_requests") {
+      return handleGetMaintenanceRequests(ss, session);
+    }
+    if (action === "create_maintenance_request") {
+      return handleCreateMaintenanceRequest(ss, session, data);
+    }
+    if (action === "update_maintenance_request") {
+      if (session.role !== "owner" && session.role !== "admin") return forbiddenResponse("Only owners and administrators can update maintenance requests.");
+      return handleUpdateMaintenanceRequest(ss, session, data);
+    }
+
+    // Tenant Self-Service Permitted Profile Update
+    if (action === "tenant_update_profile") {
+      return handleTenantSelfUpdateProfile(ss, session, data);
+    }
+
+    // Roles & Permissions RBAC Matrix (Admin edit; authenticated read)
+    if (action === "get_role_permissions") {
+      return handleGetRolePermissions(ss, session);
+    }
+    if (action === "update_role_permissions") {
+      if (session.role !== "admin") return forbiddenResponse("Only Super Admin can modify role permissions.");
+      return handleUpdateRolePermissions(ss, session, data);
+    }
+
+    // System Audit Logs (Super Admin ONLY)
+    if (action === "admin_get_audit_logs") {
+      if (session.role !== "admin") return forbiddenResponse("Only Super Admin can access system audit logs.");
+      return handleAdminGetAuditLogs(ss, session);
+    }
+
     return jsonResponse({ status: "error", code: "NOT_FOUND", message: "Unrecognized API action: " + action });
 
   } catch (err) {
@@ -426,7 +512,7 @@ function handleAuthLogin(ss, data) {
       isAdminValid = true;
     } else if (plainAdminPass && plainAdminPass === passcode) {
       isAdminValid = true;
-    } else if (passcode === "admin") {
+    } else if (!storedAdminHash && !plainAdminPass && passcode === "admin") {
       isAdminValid = true;
     } else {
       // Also check Users sheet if an admin row exists with matching password
@@ -1022,7 +1108,23 @@ function handleAdminGetAccounts(ss, session) {
   var tenants = getRowsAsObjects(tenantsSheet);
   var owners = ownersSheet ? getRowsAsObjects(ownersSheet) : [];
 
-  var tenantList = tenants.map(function(t) {
+  var isAdminScope = session && session.role === "admin";
+  var scopedTenantIds = {};
+  if (!isAdminScope && session && session.ownerId) {
+    var tenanciesSheet = ss.getSheetByName("Tenancies");
+    var tenancies = tenanciesSheet ? getRowsAsObjects(tenanciesSheet) : [];
+    for (var ti = 0; ti < tenancies.length; ti++) {
+      if (tenancies[ti].Owner_ID === session.ownerId) {
+        scopedTenantIds[tenancies[ti].Tenant_ID] = true;
+      }
+    }
+  }
+
+  var filteredTenants = isAdminScope ? tenants : tenants.filter(function(t) {
+    return !!scopedTenantIds[t.Tenant_ID];
+  });
+
+  var tenantList = filteredTenants.map(function(t) {
     var matchingUser = null;
     for (var i = 0; i < users.length; i++) {
       if (users[i].User_ID === t.User_ID || users[i].Linked_ID === t.Tenant_ID) {
@@ -1045,7 +1147,7 @@ function handleAdminGetAccounts(ss, session) {
     };
   });
 
-  var ownerList = owners.map(function(o) {
+  var ownerList = isAdminScope ? owners.map(function(o) {
     var matchingUser = null;
     for (var i = 0; i < users.length; i++) {
       if (users[i].User_ID === o.User_ID || users[i].Linked_ID === o.Owner_ID) {
@@ -1066,7 +1168,7 @@ function handleAdminGetAccounts(ss, session) {
       status: matchingUser ? matchingUser.Status : "active",
       createdAt: o.Created_At
     };
-  });
+  }) : [];
 
   return jsonResponse({
     status: "success",
@@ -1456,11 +1558,29 @@ function handleAdminEditAccount(ss, session, data) {
     return jsonResponse({ status: "error", code: "NOT_FOUND", message: "Account not found." });
   }
 
+  // Prevent privilege escalation: non-admins cannot change roles and no user may change their own role
+  if (data.role && data.role.toString().toLowerCase().trim() !== targetRole.toString().toLowerCase().trim()) {
+    return forbiddenResponse("Role changes are restricted. Users cannot modify their own or unauthorized roles.");
+  }
   if (targetRole === "admin" && session.role !== "admin") {
     return forbiddenResponse("Administrator profiles can only be edited by administrators.");
   }
   if (targetRole === "owner" && session.role !== "admin" && session.userId !== targetUserId) {
     return forbiddenResponse("Only administrators can edit other owner accounts.");
+  }
+  if (targetRole === "tenant" && session.role === "owner") {
+    var tScopeSheet = ss.getSheetByName("Tenancies");
+    var tScopeRows = tScopeSheet ? getRowsAsObjects(tScopeSheet) : [];
+    var ownsTenant = false;
+    for (var ts = 0; ts < tScopeRows.length; ts++) {
+      if (tScopeRows[ts].Owner_ID === session.ownerId && (tScopeRows[ts].Tenant_ID === accountId)) {
+        ownsTenant = true;
+        break;
+      }
+    }
+    if (!ownsTenant && tScopeRows.length > 0) {
+      return forbiddenResponse("You can only edit tenants linked to your own properties.");
+    }
   }
 
   if (nameCol !== -1) usersSheet.getRange(targetRowIdx, nameCol + 1).setValue(sanitizeSpreadsheetValue(name));
@@ -2414,6 +2534,7 @@ function ensureSchema(ss) {
 
   initOrRotateAdminConfig(ss);
   ensureDefaultUsers(ss);
+  ensureDefaultRolesAndPermissions(ss);
 }
 
 function handleInitSystem(ss) {
@@ -2500,6 +2621,10 @@ function handleSyncPull(ss, session) {
   if (session && session.role === "tenant" && session.tenantId) {
     visibleBills = bills.filter(function(b) {
       return b.Tenant_ID === session.tenantId || (activeTenant && b.Tenant_Name === activeTenant.Name);
+    });
+  } else if (session && session.role === "owner" && session.ownerId) {
+    visibleBills = bills.filter(function(b) {
+      return !b.Owner_ID || b.Owner_ID === session.ownerId;
     });
   }
 
@@ -2645,6 +2770,33 @@ function handleSyncPull(ss, session) {
     cloudWebhookUrl = adminCfg.webhook_deployment_url || undefined;
   }
 
+  var scopedProps = filterRowsByRole(properties, session, "Owner_ID", null);
+  var agSheet = ss.getSheetByName("Rental_Agreements");
+  var agRows = agSheet ? getRowsAsObjects(agSheet) : [];
+  var scopedAgreements = filterRowsByRole(agRows, session, "Owner_ID", "Tenant_ID");
+  var maintSheet = ss.getSheetByName("Maintenance_Requests");
+  var maintRows = maintSheet ? getRowsAsObjects(maintSheet) : [];
+  var scopedMaintenance = filterRowsByRole(maintRows, session, "Owner_ID", "Tenant_ID");
+  var permsMap = getRolePermissionsMap(ss);
+  var auditList = [];
+  if (session && session.role === "admin") {
+    var auditSheet = ss.getSheetByName("Audit_Log");
+    if (auditSheet) {
+      auditList = getRowsAsObjects(auditSheet).slice(-100).reverse().map(function(a) {
+        return {
+          eventId: a.Event_ID,
+          actorUserId: a.Actor_User_ID,
+          actorRole: a.Actor_Role,
+          action: a.Action,
+          targetEntity: a.Target_Entity,
+          targetRecordId: a.Target_Record_ID,
+          details: a.Details,
+          timestamp: a.Timestamp
+        };
+      });
+    }
+  }
+
   return jsonResponse({
     status: "success",
     success: true,
@@ -2653,9 +2805,14 @@ function handleSyncPull(ss, session) {
     owner: ownerData,
     room: roomData,
     bills: cleanBills,
-    payments: payments,
+    payments: filterRowsByRole(payments, session, "Owner_ID", "Tenant_ID"),
     accounts: accountsList,
     registrations: registrationsList,
+    properties: scopedProps.map(mapPropertyObj),
+    agreements: scopedAgreements.map(mapAgreementObj),
+    maintenanceRequests: scopedMaintenance.map(mapMaintenanceObj),
+    rolePermissions: permsMap,
+    auditLogs: auditList,
     webhookUrl: cloudWebhookUrl
   });
 }
@@ -4640,6 +4797,440 @@ function handleSendBillEmail(ss, session, data) {
   } catch (err) {
     return jsonResponse({ status: "error", message: "Failed to send bill email: " + err.toString() });
   }
+}
+
+/* ===================================================================
+   RBAC v3 EXTENSION: Roles, Permissions, Owner Self-Reg, Properties,
+   Rental Agreements, Maintenance Requests & Admin Audit Logs
+   =================================================================== */
+
+var DEFAULT_ROLE_PERMISSIONS = {
+  admin: [
+    "manage_owners", "manage_tenants", "manage_properties", "manage_agreements",
+    "manage_bills", "manage_maintenance", "manage_roles", "view_audit_logs",
+    "manage_system", "view_global_reports"
+  ],
+  owner: [
+    "manage_own_properties", "manage_own_tenants", "manage_own_agreements",
+    "manage_own_bills", "manage_own_maintenance", "approve_own_applicants",
+    "view_own_reports"
+  ],
+  tenant: [
+    "view_own_property", "view_own_agreement", "view_own_bills",
+    "download_own_receipts", "submit_meter_reading", "submit_maintenance",
+    "update_own_profile"
+  ]
+};
+
+function ensureDefaultRolesAndPermissions(ss) {
+  var rolesSheet = ss.getSheetByName("Roles");
+  var permsSheet = ss.getSheetByName("Permissions");
+  var now = new Date().toISOString();
+
+  if (rolesSheet && rolesSheet.getLastRow() <= 1) {
+    rolesSheet.appendRow(["role-admin", "admin", "Super Admin", "Full platform control, governance & audit logs", now]);
+    rolesSheet.appendRow(["role-owner", "owner", "Property Owner", "Manage own properties, tenants, billing & maintenance", now]);
+    rolesSheet.appendRow(["role-tenant", "tenant", "Tenant", "Self-service portal for own tenancy, bills & requests", now]);
+  }
+  if (permsSheet && permsSheet.getLastRow() <= 1) {
+    for (var roleKey in DEFAULT_ROLE_PERMISSIONS) {
+      var list = DEFAULT_ROLE_PERMISSIONS[roleKey];
+      for (var i = 0; i < list.length; i++) {
+        permsSheet.appendRow(["perm-" + roleKey + "-" + i, roleKey, list[i], "true", now]);
+      }
+    }
+  }
+}
+
+function getRolePermissionsMap(ss) {
+  var permsSheet = ss.getSheetByName("Permissions");
+  if (!permsSheet || permsSheet.getLastRow() <= 1) return DEFAULT_ROLE_PERMISSIONS;
+  var rows = getRowsAsObjects(permsSheet);
+  var out = { admin: [], owner: [], tenant: [] };
+  rows.forEach(function(r) {
+    var rk = (r.Role_Key || "").toLowerCase().trim();
+    var allowed = (r.Allowed || "").toString().toLowerCase() !== "false";
+    if (out[rk] && allowed && r.Permission_Key) out[rk].push(r.Permission_Key);
+  });
+  return out;
+}
+
+function filterRowsByRole(rows, session, ownerCol, tenantCol) {
+  if (!session || session.role === "admin") return rows || [];
+  if (session.role === "owner") {
+    return (rows || []).filter(function(r) {
+      return ownerCol && (!r[ownerCol] || r[ownerCol] === session.ownerId);
+    });
+  }
+  if (session.role === "tenant") {
+    return (rows || []).filter(function(r) {
+      return tenantCol && r[tenantCol] && r[tenantCol] === session.tenantId;
+    });
+  }
+  return [];
+}
+
+function mapPropertyObj(p) {
+  return {
+    id: p.Property_ID,
+    ownerId: p.Owner_ID || "",
+    title: p.Title || "",
+    baseRent: Number(p.Base_Rent) || 0,
+    elecRate: Number(p.Elec_Rate) || 8.0,
+    meterSerial: p.Meter_Serial || "",
+    currentMeter: Number(p.Current_Meter) || 0,
+    createdAt: p.Created_At || "",
+    updatedAt: p.Updated_At || ""
+  };
+}
+
+function mapAgreementObj(a) {
+  return {
+    id: a.Agreement_ID,
+    propertyId: a.Property_ID || "",
+    ownerId: a.Owner_ID || "",
+    tenantId: a.Tenant_ID || "",
+    tenantName: a.Tenant_Name || "",
+    propertyTitle: a.Property_Title || "",
+    startDate: a.Start_Date || "",
+    endDate: a.End_Date || "",
+    monthlyRent: Number(a.Monthly_Rent) || 0,
+    securityDeposit: Number(a.Security_Deposit) || 0,
+    terms: a.Terms || "",
+    status: a.Status || "active",
+    createdAt: a.Created_At || "",
+    updatedAt: a.Updated_At || ""
+  };
+}
+
+function mapMaintenanceObj(m) {
+  return {
+    id: m.Request_ID,
+    propertyId: m.Property_ID || "",
+    ownerId: m.Owner_ID || "",
+    tenantId: m.Tenant_ID || "",
+    tenantName: m.Tenant_Name || "",
+    propertyTitle: m.Property_Title || "",
+    title: m.Title || "",
+    category: m.Category || "General",
+    priority: m.Priority || "medium",
+    description: m.Description || "",
+    status: m.Status || "open",
+    ownerNotes: m.Owner_Notes || "",
+    createdAt: m.Created_At || "",
+    updatedAt: m.Updated_At || ""
+  };
+}
+
+function handleRegisterOwner(ss, data) {
+  var lock = LockService.getScriptLock();
+  try { lock.waitLock(10000); } catch (e) {
+    return jsonResponse({ status: "error", code: "BUSY", message: "Server busy, try again." });
+  }
+  try {
+    var name = (data.name || "").toString().trim();
+    var username = (data.username || "").toString().trim().toLowerCase().replace(/[^a-z0-9._-]/g, "");
+    var phone = (data.phone || "").toString().trim();
+    var email = (data.email || "").toString().trim().toLowerCase();
+    var password = (data.password || "").toString();
+    var upiId = (data.upiId || "").toString().trim();
+    var address = (data.address || "").toString().trim();
+
+    if (!name || !username || !phone || !email || password.length < 6) {
+      return jsonResponse({ status: "error", code: "INVALID_INPUT", message: "All fields required; password must be at least 6 characters." });
+    }
+    if (!checkRateLimit("rl_reg_owner_" + email, 5, 600)) {
+      return jsonResponse({ status: "error", code: "TOO_MANY_REQUESTS", message: "Too many registration attempts. Please try later." });
+    }
+
+    var usersSheet = ss.getSheetByName("Users");
+    var ownersSheet = ss.getSheetByName("Owners");
+    var users = getRowsAsObjects(usersSheet);
+    for (var i = 0; i < users.length; i++) {
+      var u = users[i];
+      if ((u.Username || "").toLowerCase() === username || (u.Email || "").toLowerCase() === email) {
+        return jsonResponse({ status: "error", code: "DUPLICATE", message: "An account with this username or email already exists." });
+      }
+    }
+
+    var now = new Date().toISOString();
+    var userId = "usr-own-" + Date.now();
+    var ownerId = "owner-" + Date.now();
+    // SECURITY: Role is HARDCODED to "owner". Client-supplied role values are ignored.
+    usersSheet.appendRow([userId, "owner", username, phone, email, hashPasscode(password, SALT), sanitizeSpreadsheetValue(name), "active", ownerId, now, now, ""]);
+    ownersSheet.appendRow([ownerId, userId, sanitizeSpreadsheetValue(name), sanitizeSpreadsheetValue(phone), sanitizeSpreadsheetValue(address), sanitizeSpreadsheetValue(upiId), now, now]);
+
+    logAudit(ss, userId, "owner", "OWNER_SELF_REGISTER", "Owners", ownerId, "Public owner registration: " + name);
+    return jsonResponse({
+      status: "success",
+      success: true,
+      message: "Owner account created successfully. You can now sign in.",
+      owner: { ownerId: ownerId, userId: userId, role: "owner", name: name, username: username, email: email, phone: phone }
+    });
+  } finally {
+    try { lock.releaseLock(); } catch (_) {}
+  }
+}
+
+function handleAdminDeleteOwner(ss, session, data) {
+  var ownerId = (data.ownerId || data.userId || "").toString().trim();
+  if (!ownerId) return jsonResponse({ status: "error", code: "INVALID_INPUT", message: "Owner ID required." });
+  var ownersSheet = ss.getSheetByName("Owners");
+  var usersSheet = ss.getSheetByName("Users");
+  var removed = false;
+
+  if (ownersSheet && ownersSheet.getLastRow() > 1) {
+    var oVals = ownersSheet.getDataRange().getValues();
+    for (var i = oVals.length - 1; i >= 1; i--) {
+      if (oVals[i][0] === ownerId || oVals[i][1] === ownerId) {
+        ownersSheet.deleteRow(i + 1);
+        removed = true;
+      }
+    }
+  }
+  if (usersSheet && usersSheet.getLastRow() > 1) {
+    var uVals = usersSheet.getDataRange().getValues();
+    var uRoleIdx = uVals[0].indexOf("Role");
+    var uLinkedIdx = uVals[0].indexOf("Linked_ID");
+    for (var j = uVals.length - 1; j >= 1; j--) {
+      if ((uVals[j][0] === ownerId || uVals[j][uLinkedIdx] === ownerId) && uVals[j][uRoleIdx] === "owner") {
+        usersSheet.deleteRow(j + 1);
+        removed = true;
+      }
+    }
+  }
+  if (!removed) return jsonResponse({ status: "error", code: "NOT_FOUND", message: "Owner account not found." });
+  logAudit(ss, session.userId, session.role, "ADMIN_DELETE_OWNER", "Owners", ownerId, "Deleted owner account");
+  return jsonResponse({ status: "success", success: true, message: "Owner account deleted." });
+}
+
+function handleGetProperties(ss, session) {
+  var sheet = ss.getSheetByName("Properties");
+  var rows = sheet ? getRowsAsObjects(sheet) : [];
+  var scoped = filterRowsByRole(rows, session, "Owner_ID", null);
+  return jsonResponse({ status: "success", success: true, properties: scoped.map(mapPropertyObj) });
+}
+
+function handleCreateProperty(ss, session, data) {
+  var title = (data.title || "").toString().trim();
+  if (!title) return jsonResponse({ status: "error", code: "INVALID_INPUT", message: "Property title is required." });
+  var sheet = ss.getSheetByName("Properties");
+  var now = new Date().toISOString();
+  var propId = "prop-" + Date.now();
+  var ownerId = session.role === "admin" ? (data.ownerId || session.ownerId || "owner-1") : session.ownerId;
+  sheet.appendRow([
+    propId, ownerId, sanitizeSpreadsheetValue(title),
+    Number(data.baseRent) || 0, Number(data.elecRate) || 8,
+    sanitizeSpreadsheetValue(data.meterSerial || ""), Number(data.currentMeter) || 0,
+    now, now
+  ]);
+  logAudit(ss, session.userId, session.role, "CREATE_PROPERTY", "Properties", propId, "Created property " + title);
+  return jsonResponse({ status: "success", success: true, property: { id: propId, ownerId: ownerId, title: title, baseRent: Number(data.baseRent) || 0, elecRate: Number(data.elecRate) || 8, meterSerial: data.meterSerial || "", currentMeter: Number(data.currentMeter) || 0 } });
+}
+
+function handleUpdateProperty(ss, session, data) {
+  var propId = (data.id || data.propertyId || "").toString().trim();
+  var sheet = ss.getSheetByName("Properties");
+  if (!sheet || !propId) return jsonResponse({ status: "error", code: "INVALID_INPUT", message: "Property ID required." });
+  var vals = sheet.getDataRange().getValues();
+  var h = vals[0];
+  for (var i = 1; i < vals.length; i++) {
+    if (vals[i][0] === propId) {
+      var rowOwner = vals[i][h.indexOf("Owner_ID")];
+      if (session.role !== "admin" && rowOwner !== session.ownerId) {
+        return forbiddenResponse("You can only modify your own properties.");
+      }
+      if (data.title !== undefined) sheet.getRange(i + 1, h.indexOf("Title") + 1).setValue(sanitizeSpreadsheetValue(data.title));
+      if (data.baseRent !== undefined) sheet.getRange(i + 1, h.indexOf("Base_Rent") + 1).setValue(Number(data.baseRent) || 0);
+      if (data.elecRate !== undefined) sheet.getRange(i + 1, h.indexOf("Elec_Rate") + 1).setValue(Number(data.elecRate) || 8);
+      if (data.meterSerial !== undefined) sheet.getRange(i + 1, h.indexOf("Meter_Serial") + 1).setValue(sanitizeSpreadsheetValue(data.meterSerial));
+      if (data.currentMeter !== undefined) sheet.getRange(i + 1, h.indexOf("Current_Meter") + 1).setValue(Number(data.currentMeter) || 0);
+      sheet.getRange(i + 1, h.indexOf("Updated_At") + 1).setValue(new Date().toISOString());
+      logAudit(ss, session.userId, session.role, "UPDATE_PROPERTY", "Properties", propId, "Updated property");
+      return jsonResponse({ status: "success", success: true, message: "Property updated." });
+    }
+  }
+  return jsonResponse({ status: "error", code: "NOT_FOUND", message: "Property not found." });
+}
+
+function handleDeleteProperty(ss, session, data) {
+  var propId = (data.id || data.propertyId || "").toString().trim();
+  var sheet = ss.getSheetByName("Properties");
+  if (!sheet || !propId) return jsonResponse({ status: "error", code: "INVALID_INPUT", message: "Property ID required." });
+  var vals = sheet.getDataRange().getValues();
+  var ownerIdx = vals[0].indexOf("Owner_ID");
+  for (var i = vals.length - 1; i >= 1; i--) {
+    if (vals[i][0] === propId) {
+      if (session.role !== "admin" && vals[i][ownerIdx] !== session.ownerId) {
+        return forbiddenResponse("You can only delete your own properties.");
+      }
+      sheet.deleteRow(i + 1);
+      logAudit(ss, session.userId, session.role, "DELETE_PROPERTY", "Properties", propId, "Deleted property");
+      return jsonResponse({ status: "success", success: true, message: "Property deleted." });
+    }
+  }
+  return jsonResponse({ status: "error", code: "NOT_FOUND", message: "Property not found." });
+}
+
+function handleGetAgreements(ss, session) {
+  var sheet = ss.getSheetByName("Rental_Agreements");
+  var rows = sheet ? getRowsAsObjects(sheet) : [];
+  var scoped = filterRowsByRole(rows, session, "Owner_ID", "Tenant_ID");
+  return jsonResponse({ status: "success", success: true, agreements: scoped.map(mapAgreementObj) });
+}
+
+function handleCreateAgreement(ss, session, data) {
+  var sheet = ss.getSheetByName("Rental_Agreements");
+  var now = new Date().toISOString();
+  var id = "AGR-" + Date.now().toString().slice(-6);
+  var ownerId = session.role === "admin" ? (data.ownerId || session.ownerId || "owner-1") : session.ownerId;
+  sheet.appendRow([
+    id, data.propertyId || "", ownerId, data.tenantId || "",
+    sanitizeSpreadsheetValue(data.tenantName || ""), sanitizeSpreadsheetValue(data.propertyTitle || ""),
+    data.startDate || "", data.endDate || "", Number(data.monthlyRent) || 0,
+    Number(data.securityDeposit) || 0, sanitizeSpreadsheetValue(data.terms || ""),
+    data.status || "active", now, now
+  ]);
+  logAudit(ss, session.userId, session.role, "CREATE_AGREEMENT", "Rental_Agreements", id, "Created agreement for " + (data.tenantName || ""));
+  return jsonResponse({ status: "success", success: true, id: id });
+}
+
+function handleUpdateAgreement(ss, session, data) {
+  var id = (data.id || "").toString().trim();
+  var sheet = ss.getSheetByName("Rental_Agreements");
+  if (!sheet || !id) return jsonResponse({ status: "error", code: "INVALID_INPUT", message: "Agreement ID required." });
+  var vals = sheet.getDataRange().getValues();
+  var h = vals[0];
+  for (var i = 1; i < vals.length; i++) {
+    if (vals[i][0] === id) {
+      if (session.role !== "admin" && vals[i][h.indexOf("Owner_ID")] !== session.ownerId) {
+        return forbiddenResponse("Cannot modify another owner's agreement.");
+      }
+      if (data.status !== undefined) sheet.getRange(i + 1, h.indexOf("Status") + 1).setValue(sanitizeSpreadsheetValue(data.status));
+      if (data.endDate !== undefined) sheet.getRange(i + 1, h.indexOf("End_Date") + 1).setValue(data.endDate);
+      if (data.terms !== undefined) sheet.getRange(i + 1, h.indexOf("Terms") + 1).setValue(sanitizeSpreadsheetValue(data.terms));
+      sheet.getRange(i + 1, h.indexOf("Updated_At") + 1).setValue(new Date().toISOString());
+      logAudit(ss, session.userId, session.role, "UPDATE_AGREEMENT", "Rental_Agreements", id, "Updated agreement");
+      return jsonResponse({ status: "success", success: true });
+    }
+  }
+  return jsonResponse({ status: "error", code: "NOT_FOUND", message: "Agreement not found." });
+}
+
+function handleGetMaintenanceRequests(ss, session) {
+  var sheet = ss.getSheetByName("Maintenance_Requests");
+  var rows = sheet ? getRowsAsObjects(sheet) : [];
+  var scoped = filterRowsByRole(rows, session, "Owner_ID", "Tenant_ID");
+  return jsonResponse({ status: "success", success: true, requests: scoped.map(mapMaintenanceObj) });
+}
+
+function handleCreateMaintenanceRequest(ss, session, data) {
+  var title = (data.title || "").toString().trim();
+  if (!title) return jsonResponse({ status: "error", code: "INVALID_INPUT", message: "Title is required." });
+  var sheet = ss.getSheetByName("Maintenance_Requests");
+  var now = new Date().toISOString();
+  var id = "MNT-" + Date.now().toString().slice(-6);
+  var ownerId = session.role === "owner" ? session.ownerId : (data.ownerId || "owner-1");
+  var tenantId = session.role === "tenant" ? session.tenantId : (data.tenantId || "");
+  sheet.appendRow([
+    id, data.propertyId || "", ownerId, tenantId,
+    sanitizeSpreadsheetValue(data.tenantName || ""), sanitizeSpreadsheetValue(data.propertyTitle || ""),
+    sanitizeSpreadsheetValue(title), sanitizeSpreadsheetValue(data.category || "General"),
+    sanitizeSpreadsheetValue(data.priority || "medium"), sanitizeSpreadsheetValue(data.description || ""),
+    "open", "", now, now
+  ]);
+  logAudit(ss, session.userId, session.role, "CREATE_MAINTENANCE", "Maintenance_Requests", id, "Submitted request: " + title);
+  return jsonResponse({ status: "success", success: true, id: id });
+}
+
+function handleUpdateMaintenanceRequest(ss, session, data) {
+  var id = (data.id || "").toString().trim();
+  var sheet = ss.getSheetByName("Maintenance_Requests");
+  if (!sheet || !id) return jsonResponse({ status: "error", code: "INVALID_INPUT", message: "Request ID required." });
+  var vals = sheet.getDataRange().getValues();
+  var h = vals[0];
+  for (var i = 1; i < vals.length; i++) {
+    if (vals[i][0] === id) {
+      if (session.role !== "admin" && vals[i][h.indexOf("Owner_ID")] !== session.ownerId) {
+        return forbiddenResponse("Cannot update maintenance request belonging to another owner.");
+      }
+      if (data.status !== undefined) sheet.getRange(i + 1, h.indexOf("Status") + 1).setValue(sanitizeSpreadsheetValue(data.status));
+      if (data.ownerNotes !== undefined) sheet.getRange(i + 1, h.indexOf("Owner_Notes") + 1).setValue(sanitizeSpreadsheetValue(data.ownerNotes));
+      sheet.getRange(i + 1, h.indexOf("Updated_At") + 1).setValue(new Date().toISOString());
+      logAudit(ss, session.userId, session.role, "UPDATE_MAINTENANCE", "Maintenance_Requests", id, "Status -> " + (data.status || ""));
+      return jsonResponse({ status: "success", success: true });
+    }
+  }
+  return jsonResponse({ status: "error", code: "NOT_FOUND", message: "Maintenance request not found." });
+}
+
+function handleTenantSelfUpdateProfile(ss, session, data) {
+  if (session.role !== "tenant") {
+    return forbiddenResponse("Endpoint reserved for tenant self-service profile updates.");
+  }
+  var phone = (data.phone || "").toString().trim();
+  var emergency = (data.emergency || "").toString().trim();
+  var tenantsSheet = ss.getSheetByName("Tenants");
+  var vals = tenantsSheet.getDataRange().getValues();
+  var h = vals[0];
+  for (var i = 1; i < vals.length; i++) {
+    if (vals[i][0] === session.tenantId || vals[i][1] === session.userId) {
+      if (phone) tenantsSheet.getRange(i + 1, h.indexOf("Phone") + 1).setValue(sanitizeSpreadsheetValue(phone));
+      if (emergency !== undefined) tenantsSheet.getRange(i + 1, h.indexOf("Emergency_Contact") + 1).setValue(sanitizeSpreadsheetValue(emergency));
+      tenantsSheet.getRange(i + 1, h.indexOf("Updated_At") + 1).setValue(new Date().toISOString());
+      logAudit(ss, session.userId, session.role, "TENANT_UPDATE_PROFILE", "Tenants", session.tenantId, "Updated personal contact details");
+      return jsonResponse({ status: "success", success: true, message: "Personal details updated." });
+    }
+  }
+  return jsonResponse({ status: "error", code: "NOT_FOUND", message: "Tenant profile not found." });
+}
+
+function handleGetRolePermissions(ss, session) {
+  var map = getRolePermissionsMap(ss);
+  if (session.role === "admin") {
+    return jsonResponse({ status: "success", success: true, permissions: map });
+  }
+  var own = {};
+  own[session.role] = map[session.role] || [];
+  return jsonResponse({ status: "success", success: true, permissions: own });
+}
+
+function handleUpdateRolePermissions(ss, session, data) {
+  var nextMap = data.permissions;
+  if (!nextMap || typeof nextMap !== "object") {
+    return jsonResponse({ status: "error", code: "INVALID_INPUT", message: "Permissions object required." });
+  }
+  var sheet = ss.getSheetByName("Permissions");
+  if (!sheet) return jsonResponse({ status: "error", message: "Permissions sheet missing." });
+  sheet.clearContents();
+  sheet.appendRow(SCHEMAS.Permissions);
+  formatHeaderRow(sheet, SCHEMAS.Permissions.length);
+  var now = new Date().toISOString();
+  ["admin", "owner", "tenant"].forEach(function(rk) {
+    var arr = Array.isArray(nextMap[rk]) ? nextMap[rk] : (DEFAULT_ROLE_PERMISSIONS[rk] || []);
+    arr.forEach(function(pk, idx) {
+      sheet.appendRow(["perm-" + rk + "-" + idx, rk, sanitizeSpreadsheetValue(pk), "true", now]);
+    });
+  });
+  logAudit(ss, session.userId, session.role, "UPDATE_ROLE_PERMISSIONS", "Permissions", "RBAC", "Updated role permissions matrix");
+  return jsonResponse({ status: "success", success: true, message: "RBAC permissions saved." });
+}
+
+function handleAdminGetAuditLogs(ss, session) {
+  var sheet = ss.getSheetByName("Audit_Log");
+  var logs = sheet ? getRowsAsObjects(sheet).slice(-200).reverse().map(function(a) {
+    return {
+      eventId: a.Event_ID,
+      actorUserId: a.Actor_User_ID,
+      actorRole: a.Actor_Role,
+      action: a.Action,
+      targetEntity: a.Target_Entity,
+      targetRecordId: a.Target_Record_ID,
+      details: a.Details,
+      timestamp: a.Timestamp
+    };
+  }) : [];
+  return jsonResponse({ status: "success", success: true, logs: logs });
 }
 
 

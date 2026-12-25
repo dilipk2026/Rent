@@ -1,11 +1,11 @@
 {
-  "name": "RentPulse PRO - Smart Tenant & Rent Management",
-  "short_name": "RentPulse PRO",
-  "description": "Smart tenant registration, electricity sub-meter OCR, automated billing, payment receipts, and Google Sheets synchronization.",
+  "name": "RentPulse PRO — Multi-Role Property & Billing Platform",
+  "short_name": "RentPulse",
+  "description": "Distinct workspaces for Administrators, Property Owners, and Tenants with OCR meter billing, escrow deposit ledger, and Google Sheets sync.",
   "start_url": "./index.html",
   "display": "standalone",
-  "background_color": "#0f172a",
-  "theme_color": "#0f172a",
+  "background_color": "#090e1a",
+  "theme_color": "#090e1a",
   "orientation": "portrait-primary",
   "icons": [
     {
@@ -21,17 +21,5 @@
       "purpose": "any maskable"
     }
   ],
-  "categories": ["business", "finance", "productivity"],
-  "shortcuts": [
-    {
-      "name": "Bill Generator",
-      "url": "./index.html#billing",
-      "description": "Quickly generate monthly rent & electricity bill"
-    },
-    {
-      "name": "Ledger Records",
-      "url": "./index.html#records",
-      "description": "View historical receipts and bills"
-    }
-  ]
+  "categories": ["business", "finance", "productivity"]
 }

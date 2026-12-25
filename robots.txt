@@ -1,0 +1,5 @@
+User-agent: *
+Allow: /
+Disallow: /google_apps_script.js
+
+Sitemap: ./sitemap.xml
